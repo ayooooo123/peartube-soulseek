@@ -802,7 +802,7 @@ struct WorkerEngine {
     reconnect_at: Option<Instant>,
     reconnect_backoff: Duration,
     peers: HashMap<String, (u64, Arc<Mutex<TcpStream>>)>,
-    pending_peer_msgs: HashMap<String, Vec<PeerMessage>>,
+    pending_peer_msgs: HashMap<String, (Instant, Vec<PeerMessage>)>,
     pending_connect_tokens: HashMap<u32, (String, Instant)>,
 
     searches: HashMap<u32, ActiveSearch>,
@@ -1498,18 +1498,29 @@ impl WorkerEngine {
         }
         self.peers.remove(username);
 
-        let already_connecting = self.pending_peer_msgs.contains_key(username);
-        self.pending_peer_msgs
+        let now = Instant::now();
+        let entry = self
+            .pending_peer_msgs
             .entry(username.to_owned())
-            .or_default()
-            .push(msg);
+            .or_insert_with(|| (now, Vec::new()));
+        // If a prior dial/pierce attempt has gone unanswered for >= 20s, treat it as stale and
+        // re-issue ConnectToPeer + GetPeerAddress so a dropped peer never permanently deadlocks.
+        let need_connect =
+            entry.1.is_empty() || now.duration_since(entry.0) >= Duration::from_secs(20);
+        if need_connect {
+            entry.0 = now;
+        }
+        if entry.1.len() >= 16 {
+            entry.1.drain(..entry.1.len() - 15);
+        }
+        entry.1.push(msg);
 
-        if !already_connecting {
+        if need_connect {
             // Modern connection order (Nicotine+ 3.2.1+ / SoulseekQt):
             // Send both ConnectToPeer(token, user, "P") AND GetPeerAddress(user).
             let connect_token = next_token();
             self.pending_connect_tokens
-                .insert(connect_token, (username.to_owned(), Instant::now()));
+                .insert(connect_token, (username.to_owned(), now));
             self.send_server(&ServerRequest::ConnectToPeer {
                 token: connect_token,
                 username: username.to_owned(),
@@ -1670,7 +1681,7 @@ impl WorkerEngine {
                 }
                 self.peers
                     .insert(username.clone(), (conn_id, Arc::clone(&writer)));
-                if let Some(queued) = self.pending_peer_msgs.remove(&username) {
+                if let Some((_, queued)) = self.pending_peer_msgs.remove(&username) {
                     for msg in queued {
                         let _ = Self::write_peer_msg(&writer, &msg);
                     }
@@ -2551,17 +2562,22 @@ impl WorkerEngine {
             }
         }
 
-        // 5. Clean stale pending ConnectToPeer correlation tokens
+        // 5. Clean stale pending ConnectToPeer correlation tokens and unanswered peer dials
         self.pending_connect_tokens
             .retain(|_, (_, created)| now.duration_since(*created) < Duration::from_secs(30));
+        self.pending_peer_msgs
+            .retain(|_, (created, _)| now.duration_since(*created) < Duration::from_secs(30));
 
-        // 6. Check cancelled queued downloads & poll PlaceInQueue every 30s
+        // 6. Check cancelled downloads (including stalled in-flight sockets) & poll PlaceInQueue every 30s
         let mut to_poll = Vec::new();
         let mut i = 0;
         while i < self.downloads.len() {
-            if self.downloads[i].in_flight_socket.is_none()
-                && self.downloads[i].cancel.load(Ordering::Acquire)
-            {
+            if self.downloads[i].cancel.load(Ordering::Acquire) {
+                if let Some(sock) = &self.downloads[i].in_flight_socket {
+                    let _ = sock.lock().shutdown(std::net::Shutdown::Both);
+                    i += 1;
+                    continue;
+                }
                 let mut dl = self.downloads.remove(i);
                 if let Some(reply) = dl.reply.take() {
                     let _ = reply.send(Err(ClientError::Transfer(
@@ -2571,6 +2587,7 @@ impl WorkerEngine {
                 continue;
             }
             if self.downloads[i].in_flight_socket.is_none()
+                && self.downloads[i].transfer_token.is_none()
                 && now.duration_since(self.downloads[i].last_queue_poll)
                     >= PLACE_IN_QUEUE_POLL_INTERVAL
             {
@@ -2583,6 +2600,16 @@ impl WorkerEngine {
             i += 1;
         }
         for (u, f) in to_poll {
+            // If the peer closed the control socket after we queued, re-send QueueUpload so peers
+            // that evicted our queue slot on disconnect re-enqueue the file.
+            if !self.peers.contains_key(&u) {
+                let _ = self.ensure_peer_control(
+                    &u,
+                    PeerMessage::QueueUpload {
+                        filename: f.clone(),
+                    },
+                );
+            }
             let _ = self.ensure_peer_control(&u, PeerMessage::PlaceInQueueRequest { filename: f });
         }
 
